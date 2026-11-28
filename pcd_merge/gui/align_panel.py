@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog
 
 from .. import retry
 from ..cleanup import CleanupOptions, clean_masks
+from ..edits import cleanup_edits
 from ..exporters import FORMATS, file_filter
 from ..files import save_merged
 from ..quality import assess, fmt_distance
@@ -85,20 +86,38 @@ def merge_and_save(sources, names, transforms, path, include, add_source, compre
     return path, n, partial, notes, include
 
 
-def cleanup_preview(origins, counts, transforms, previews, opts):
+def cleanup_preview(origins, counts, transforms, previews, opts, shown=None, keys=None):
     """Run the chosen clean-up on the preview points (a random subset of each
     scan, already in memory), so ticking an option updates the view quickly.
+    ``shown`` (per scan, optional) leaves out points already deleted in Edit
+    mode: they are gone, so they neither count as evidence nor as duplicates.
 
     Returns per scan a mask of the preview points that would be kept, the
-    stats and the counts, scaled up to an estimate for the full scans."""
-    xyz, weights = [], []
-    for n, t, p in zip(counts, transforms, previews):
+    stats, the counts scaled up to an estimate for the full scans, the
+    weights, and (with ``keys``) the delete edits that apply it now
+    (:func:`~pcd_merge.edits.cleanup_edits`)."""
+    xyz, sub, weights = [], [], []
+    for k, (n, t, p) in enumerate(zip(counts, transforms, previews)):
         t = np.asarray(t, dtype=np.float64)
-        xyz.append(p @ t[:3, :3].T + t[:3, 3])
-        weights.append(n / max(len(p), 1))
-    keep, stats = clean_masks(xyz, origins, opts, weights=weights)
-    removed = [int(round((~k).sum() * w)) for k, w in zip(keep, weights)]
-    return keep, stats, removed, weights
+        m = shown[k] if shown is not None and shown[k] is not None \
+            and len(shown[k]) == len(p) else None
+        q = p if m is None else p[m]
+        sub.append(m)
+        xyz.append(q @ t[:3, :3].T + t[:3, 3])
+        weights.append(n / max(len(q), 1))
+    why = []
+    keep_s, stats = clean_masks(xyz, origins, opts, weights=weights, why=why)
+    keep = []
+    for p, k_, m in zip(previews, keep_s, sub):
+        if m is None:
+            keep.append(k_)
+        else:
+            full = np.ones(len(p), dtype=bool)
+            full[m] = k_
+            keep.append(full)
+    removed = [int(round((~k).sum() * w)) for k, w in zip(keep_s, weights)]
+    edits = cleanup_edits(xyz, why, stats, keys) if keys is not None else []
+    return keep, stats, removed, weights, edits
 
 
 # --------------------------------------------------------------------------
@@ -226,7 +245,7 @@ class AlignPanel(QWidget):
         cv.addWidget(rep)
 
         # ---- clean-up: built here (the merge uses it) but shown in Edit mode
-        box = self.cleanup_box = QGroupBox("Automatic clean-up (applied when saving)")
+        box = self.cleanup_box = QGroupBox("Automatic clean-up")
         cl = QVBoxLayout(box)
         self.cb_dedup = QCheckBox("Remove duplicates where scans overlap")
         self.cb_dedup.setToolTip(
@@ -245,10 +264,12 @@ class AlignPanel(QWidget):
         drow.addWidget(self.dedup_cell)
         drow.addStretch(1)
         cl.addLayout(drow)
-        self.cb_denoise = QCheckBox("Remove isolated noise (dust, rain, strays)")
+        self.cb_denoise = QCheckBox("Remove isolated noise when saving (dust, rain, strays)")
         self.cb_denoise.setToolTip(
             "Drops points that are far from all of their neighbours compared with the rest "
-            "of the scan. Conservative: real surfaces are kept.")
+            "of the scan. Conservative: real surfaces are kept. It is decided point by point, "
+            "so it needs every point: it is done when the cloud is saved, not with Delete "
+            "now (the view shows the strays it finds among the drawn points).")
         cl.addWidget(self.cb_denoise)
         self.cb_moving = QCheckBox("Remove moving objects (people, cars)")
         self.cb_moving.setToolTip(
@@ -268,6 +289,20 @@ class AlignPanel(QWidget):
         prow.addWidget(self.removed_mode)
         prow.addStretch(1)
         cl.addLayout(prow)
+        arow = QHBoxLayout()
+        self.b_cleanup_apply = QPushButton("Delete them now")
+        self.b_cleanup_apply.setProperty("danger", True)
+        self.b_cleanup_apply.setToolTip(
+            "Delete the moving objects and duplicates the clean-up found, straight away, like "
+            "Delete does with a selection: they go from the view, the edit is listed under "
+            "Edits, Undo (Ctrl+Z) brings them back and Restore works on any part of them. "
+            "It applies to every full-resolution point in the same places when you save.")
+        self.b_cleanup_apply.setEnabled(False)
+        self.b_cleanup_apply.clicked.connect(self.apply_cleanup)
+        arow.addWidget(self.b_cleanup_apply)
+        arow.addStretch(1)
+        cl.addLayout(arow)
+        self._cleanup_edits = []  # the latest preview's result, as edits
         self.cleanup_info = QLabel("")
         self.cleanup_info.setWordWrap(True)
         self.cleanup_info.setStyleSheet(HINT_STYLE)
@@ -372,6 +407,7 @@ class AlignPanel(QWidget):
         self.b_base.setEnabled(not busy)
         self.b_add.setEnabled(not busy)
         self.manual.update_buttons(busy)
+        self.update_cleanup_button(busy)
         self._update_steps()
 
     def _update_steps(self):
@@ -695,7 +731,7 @@ class AlignPanel(QWidget):
         opts = self.cleanup_options()
         chosen = [name for name, on in (("duplicates", opts.dedup), ("noise", opts.denoise),
                                         ("moving objects", opts.remove_moving)) if on]
-        n_edits = len(self.doc.edits.point_edits)
+        n_edits = len(self.doc.edits.steps())
         self.cleanup_summary.setText(
             ("Clean-up when merging: removes " + ", ".join(chosen) if chosen else
              "No automatic clean-up")
@@ -706,6 +742,8 @@ class AlignPanel(QWidget):
         """Options, scans or alignment changed: drop the old preview and
         schedule a new one (debounced, so dragging the cell size stays smooth)."""
         self._cleanup_gen += 1
+        self._cleanup_edits = []
+        self.b_cleanup_apply.setEnabled(False)
         self.win.view.set_removed(None)
         opts = self.cleanup_options()
         self.update_cleanup_summary()
@@ -729,9 +767,13 @@ class AlignPanel(QWidget):
         tfs = doc.transforms()
         origins = [s.sensor_origin(t) for s, t in zip(doc.scans, tfs)]
         counts = [s.points for s in doc.scans]
+        view = self.win.view
+        shown = [~view.project_points(i)[1] if len(s.sample) else None
+                 for i, s in enumerate(doc.scans)]
+        keys = [s.entry.key for s in doc.scans]
         thread = QThread()
         worker = QuietWorker(self._cleanup_gen, cleanup_preview, origins, counts, tfs,
-                             doc.previews(), opts)
+                             doc.previews(), opts, shown, keys)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
         worker.finished.connect(self._cleanup_done)
@@ -750,7 +792,11 @@ class AlignPanel(QWidget):
         self._cleanup_thread_ended()
         if gen != self._cleanup_gen:
             return  # options changed meanwhile; a newer preview is on its way
-        keep, stats, removed, weights = payload
+        keep, stats, removed, weights, edits = payload
+        self._cleanup_edits = edits
+        self._cleanup_counts = (
+            int(sum(c * w for c, w in zip(stats.moving, weights))) if stats.moving else 0,
+            int(sum(c * w for c, w in zip(stats.duplicate, weights))) if stats.duplicate else 0)
         total = sum(s.points for s in self.doc.scans)
         lines = []
         if sum(removed):
@@ -767,8 +813,41 @@ class AlignPanel(QWidget):
             lines.append("Moving objects: no scanner position for "
                          + ", ".join(self.doc.scans[i].name for i in stats.no_sensor_position)
                          + ", so it is not used as evidence.")
+        if edits:
+            lines.append("Delete them now to apply the moving objects and duplicates in the "
+                         "view straight away (Undo brings them back).")
+        if stats.noise and sum(stats.noise) and self.cb_denoise.isChecked():
+            lines.append("Noise is removed when you save.")
         self.cleanup_info.setText("\n".join(lines))
+        self.update_cleanup_button()
         self.win.view.set_removed(keep)
+
+    def update_cleanup_button(self, busy: bool | None = None):
+        if busy is None:
+            busy = self.win.tasks.busy if hasattr(self.win, "tasks") else False
+        self.b_cleanup_apply.setEnabled(bool(self._cleanup_edits) and not busy)
+
+    def apply_cleanup(self):
+        """Delete what the clean-up found now, as one edit (one undo)."""
+        edits = self._cleanup_edits
+        if not edits:
+            return
+        moving, dup = getattr(self, "_cleanup_counts", (0, 0))
+        kinds = [k for k, n in (("moving objects", moving), ("duplicates", dup)) if n]
+        label = (f"Automatic clean-up: deleted about {moving + dup:,} points "
+                 f"({', '.join(kinds) or 'clean-up'})")
+        for e in edits:
+            e.label = label
+        self._cleanup_edits = []
+        # Done: saving must not run them again (it would undo any Restore).
+        for cb in (self.cb_moving, self.cb_dedup):
+            cb.blockSignals(True)
+            cb.setChecked(False)
+            cb.blockSignals(False)
+        self.dedup_cell.setEnabled(False)
+        self._store_settings()
+        self.doc.add_edits(edits)  # redraws, and re-runs the preview for what is left
+        self.status.emit(label + ". Undo (Ctrl+Z) brings them back.")
 
     def _cleanup_failed(self, gen, message):
         self._cleanup_thread_ended()

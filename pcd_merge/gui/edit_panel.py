@@ -400,7 +400,7 @@ class EditPanel(QWidget):
             "Edits apply to the visible scans only." if scope is not None else
             "Edits apply to every scan. Hide scans in the list to edit only the others.")
         self.history.clear()
-        for e in st.point_edits:
+        for e in st.steps():
             QListWidgetItem(_describe(e), self.history)
         if self.history.count():
             self.history.scrollToBottom()

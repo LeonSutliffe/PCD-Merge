@@ -999,3 +999,40 @@ def test_tool_rail_mode_keys_and_selection_bar(window, qtbot, scans):
     win.modes.setCurrentIndex(0)
     assert not rail.buttons["brush"].isVisible()
     win.doc.dirty = False
+
+
+def test_automatic_cleanup_deletes_live_and_undoes(window, qtbot, scans):
+    win = window()
+    win.load_paths(scans)
+    _wait(qtbot, win)
+    ap, panel, view, doc = win.align_panel, win.edit_panel, win.view, win.doc
+    ap.voxel.setValue(0.3)
+    ap.start_align()
+    _wait(qtbot, win)
+    win.modes.setCurrentIndex(1)
+    assert not ap.b_cleanup_apply.isEnabled()
+    ap.cb_dedup.setChecked(True)
+    qtbot.waitUntil(lambda: ap.b_cleanup_apply.isEnabled(), timeout=60_000)
+    assert view._removed is not None  # the preview is drawn
+    ap.b_cleanup_apply.click()
+    # one step in the history, one edit per scan, and the points left the view
+    assert len(doc.edits.steps()) == 1 and len(doc.edits.point_edits) == 2
+    assert panel.history.count() == 1
+    assert panel.history.item(0).text().startswith("Automatic clean-up: deleted about")
+    assert panel.history.item(0).text().endswith("(duplicates)")
+    assert not ap.cb_dedup.isChecked()  # done: the merge does not run it again
+    assert not doc.project.settings["cleanup"]["dedup"]
+    hidden = [view.project_points(i)[1] for i in range(2)]
+    assert all(h.any() for h in hidden) and all(not h.all() for h in hidden)
+    panel.undo()
+    assert not doc.edits.point_edits
+    assert not any(view.project_points(i)[1].any() for i in range(2))
+    panel.redo()
+    assert len(doc.edits.point_edits) == 2
+    # ticking again looks only at what is left: far fewer duplicates now
+    ap.cb_dedup.setChecked(True)
+    qtbot.waitUntil(lambda: not ap.cleanup_info.text().startswith("Updating"), timeout=60_000)
+    qtbot.waitUntil(lambda: ap._cleanup_thread is None, timeout=60_000)
+    left = sum((~k).sum() for k in view._removed) if view._removed is not None else 0
+    assert left < 0.5 * sum(h.sum() for h in hidden)
+    win.doc.dirty = False
