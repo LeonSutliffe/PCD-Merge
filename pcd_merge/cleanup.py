@@ -116,24 +116,61 @@ def noise_mask(xyz: np.ndarray, neighbors: int = 20, std_ratio: float = 3.0) -> 
 
 # --------------------------------------------------------------------------
 # Moving objects
+#
+# Three stages:
+#
+# 1. Evidence. A point of scan A counts as "gone" when another scan B measured
+#    further than it in that direction (its laser went past the spot) and B
+#    has no point of its own there. The comparison is made across the surface,
+#    not along the beam: on a floor or ceiling seen at a grazing angle a few
+#    centimetres of height difference between two scans turn into metres of
+#    range difference, so the range difference is scaled by how steeply B's
+#    beam meets the surface. Only directions where B actually has a return
+#    count, and the angular cells are sized to the point density. In a thinned
+#    preview a small distant object can simply be missed by B's sample, so
+#    only directions B sampled densely enough to have hit a person-sized
+#    object count.
+# 2. Objects. The evidence points are grouped into clusters; specks and thin
+#    strips (beam streaks along a floor or wall, the typical false alarms) are
+#    dropped, as are flat horizontal patches (floor, ceiling, shelves), so
+#    only object-sized groups remain.
+# 3. Whole objects. Each remaining group is grown over the connected points of
+#    the same scan that no other scan confirms, so the parts of a moved object
+#    that the other scans could not look through (its far side, the bit
+#    against a wall) go with it, while the floor it stood on, which the other
+#    scans did see, stays.
+
+_BASE_CELLS = 720 * 180  # 0.5 deg x 1 deg
 
 
 class _RangeImage:
     """Closest return per (azimuth, elevation) cell, seen from a sensor."""
 
-    def __init__(self, xyz: np.ndarray, origin: np.ndarray, az_step_deg=0.5, el_step_deg=1.0):
-        self.origin = origin
-        self.az_n = int(round(360 / az_step_deg))
-        self.el_n = int(round(180 / el_step_deg))
-        self.az_step = np.radians(az_step_deg)
-        self.el_step = np.radians(el_step_deg)
+    def __init__(self, xyz: np.ndarray, origin: np.ndarray, az_step_deg: float | None = None,
+                 el_step_deg: float | None = None):
+        if az_step_deg is None or el_step_deg is None:
+            # About a dozen returns per cell, assuming about half the sphere is
+            # covered; never finer than 0.5 x 1 degree.
+            k = max(1.0, np.sqrt(_BASE_CELLS * 6.0 / max(len(xyz), 1)))
+            az_step_deg, el_step_deg = 0.5 * k, 1.0 * k
+        self.origin = np.asarray(origin, dtype=np.float64)
+        self.az_n = max(1, int(round(360 / az_step_deg)))
+        self.el_n = max(1, int(round(180 / el_step_deg)))
+        self.az_step = 2 * np.pi / self.az_n
+        self.el_step = np.pi / self.el_n
         r, ia, ie = self._project(xyz)
         img = np.full((self.el_n, self.az_n), np.inf)
-        order = np.argsort(-r)  # farthest first, so the closest write wins
-        img[ie[order], ia[order]] = r[order]
+        np.minimum.at(img, (ie, ia), r)
+        self.raw = img
+        # Returns per cell, averaged with the neighbours: how densely this
+        # sensor sampled each direction.
+        cnt = np.zeros((self.el_n, self.az_n))
+        np.add.at(cnt, (ie, ia), 1.0)
+        pad = np.pad(cnt, ((1, 1), (0, 0)))
+        self.density = sum(np.roll(pad, da, axis=1)[1 + de: 1 + de + self.el_n]
+                           for de in (-1, 0, 1) for da in (-1, 0, 1)) / 9.0
         # Take the minimum over neighbouring cells as well: a point only counts
         # as "seen through" if the scan saw past it in all directions around it.
-        # That keeps grazing ground and edges where beams are sparse.
         out = img.copy()
         for de in (-1, 0, 1):
             shifted_e = np.full_like(img, np.inf)
@@ -157,12 +194,30 @@ class _RangeImage:
         ie = np.clip(np.floor((el + np.pi / 2) / self.el_step).astype(np.int64), 0, self.el_n - 1)
         return r, ia, ie
 
+    def beyond(self, xyz: np.ndarray) -> np.ndarray:
+        """How much further this sensor measured than each point, in the
+        point's direction and every neighbouring one (<= 0: not seen past;
+        also 0 where the sensor has no return in that very direction)."""
+        r, ia, ie = self._project(xyz)
+        out = self.img[ie, ia] - r
+        out[~np.isfinite(self.raw[ie, ia]) | (r >= self.max_range)] = 0.0
+        return np.where(np.isfinite(out), out, 0.0)
+
+    def expected_hits(self, xyz: np.ndarray, size: float) -> np.ndarray:
+        """About how many returns this sensor would have put on a ``size``
+        wide object at each point, had it been there. In a thinned preview a
+        small, distant object may get none even though the full scan saw it,
+        and then its absence says nothing."""
+        r, ia, ie = self._project(xyz)
+        el = (ie + 0.5) * self.el_step - np.pi / 2
+        cell_sr = self.az_step * self.el_step * np.maximum(np.cos(el), 1e-3)
+        return self.density[ie, ia] * (size / np.maximum(r, 1e-6)) ** 2 / cell_sr
+
     def seen_through(self, xyz: np.ndarray, margin: float) -> np.ndarray:
         """True where this sensor measured further than the point in every
         neighbouring direction, so its beams passed through that spot."""
-        r, ia, ie = self._project(xyz)
-        measured = self.img[ie, ia]
-        return np.isfinite(measured) & (measured > r + margin + 0.02 * r) & (r < self.max_range)
+        r = np.linalg.norm(xyz - self.origin, axis=1)
+        return self.beyond(xyz) > margin + 0.02 * r
 
 
 def plausible_origin(xyz: np.ndarray, origin: np.ndarray, sectors: int = 36) -> bool:
@@ -185,14 +240,142 @@ def plausible_origin(xyz: np.ndarray, origin: np.ndarray, sectors: int = 36) -> 
     return (hist > 0.002 * len(xyz)).mean() >= 0.5
 
 
+def _voxel_keys(xyz: np.ndarray, cell: float) -> np.ndarray:
+    """One int64 per point naming its cell (21 bits per axis)."""
+    q = np.floor(xyz / cell).astype(np.int64) + (1 << 20)
+    q = np.clip(q, 0, (1 << 21) - 1)
+    return (q[:, 0] << 42) | (q[:, 1] << 21) | q[:, 2]
+
+
+def _local_normals(xyz: np.ndarray, query: np.ndarray, cell: float):
+    """Surface normal at each ``query`` point from the points of ``xyz`` in its
+    cell (principal axes), and whether that patch is flat. Points in cells
+    that are too sparse or not flat get no normal (NaN)."""
+    normals = np.full((len(query), 3), np.nan)
+    if not len(query) or not len(xyz):
+        return normals
+    # Two staggered grids, so a point near a cell border still gets a full patch.
+    for shift in (0.0, 0.5):
+        todo = np.flatnonzero(np.isnan(normals[:, 0]))
+        if not len(todo):
+            break
+        off = shift * cell
+        qk = _voxel_keys(query[todo] + off, cell)
+        wanted = np.unique(qk)
+        xk = _voxel_keys(xyz + off, cell)
+        sel = np.isin(xk, wanted)
+        if not sel.any():
+            continue
+        pk, inv = np.unique(xk[sel], return_inverse=True)
+        p = xyz[sel]
+        cnt = np.bincount(inv).astype(np.float64)
+        mean = np.stack([np.bincount(inv, p[:, i]) for i in range(3)], 1) / cnt[:, None]
+        d = p - mean[inv]
+        cov = np.empty((len(pk), 3, 3))
+        for i in range(3):
+            for j in range(i, 3):
+                cov[:, i, j] = cov[:, j, i] = np.bincount(inv, d[:, i] * d[:, j]) / cnt
+        w, v = np.linalg.eigh(cov)
+        flat = (cnt >= 6) & (w[:, 0] < 0.05 * np.maximum(w[:, 1], 1e-12))
+        nrm = v[:, :, 0]
+        pos = np.searchsorted(pk, qk)
+        pos = np.clip(pos, 0, len(pk) - 1)
+        hit = (pk[pos] == qk) & flat[pos]
+        normals[todo[hit]] = nrm[pos[hit]]
+    return normals
+
+
+def _gone_evidence(a_xyz: np.ndarray, image: _RangeImage, b_xyz: np.ndarray, b_tree,
+                   margin: float, normal_cell: float) -> np.ndarray:
+    """Indices of points of A that sensor B saw through and has no point near."""
+    beyond = image.beyond(a_xyz)
+    r = np.linalg.norm(a_xyz - image.origin, axis=1)
+    cand = np.flatnonzero(beyond > margin + 0.02 * r)
+    # Only where B sampled densely enough to have seen a person-sized object.
+    cand = cand[image.expected_hits(a_xyz[cand], 0.5) >= 4.0]
+    if not len(cand):
+        return cand
+    # Measure the difference across the surface: on a flat patch, B's beam
+    # ends ``beyond * |cos(incidence)|`` away from A's surface.
+    nrm = _local_normals(a_xyz, a_xyz[cand], normal_cell)
+    u = a_xyz[cand] - image.origin
+    u /= np.maximum(np.linalg.norm(u, axis=1, keepdims=True), 1e-12)
+    cosi = np.abs(np.einsum("ij,ij->i", u, np.nan_to_num(nrm)))
+    across = np.where(np.isnan(nrm[:, 0]), beyond[cand], beyond[cand] * cosi)
+    cand = cand[across > margin + 0.02 * r[cand]]
+    if not len(cand):
+        return cand
+    # Only if B has no point of its own there either.
+    d = np.asarray(_o3d_cloud(a_xyz[cand]).compute_point_cloud_distance(b_tree))
+    return cand[d > margin]
+
+
+def _clusters(xyz: np.ndarray, cell: float) -> np.ndarray:
+    """Connected groups of points: cells of size ``cell`` that touch, also
+    diagonally, belong to one group. Returns a group number per point."""
+    if not len(xyz):
+        return np.zeros(0, dtype=np.int64)
+    keys = _voxel_keys(xyz, cell)
+    uk, inv = np.unique(keys, return_inverse=True)
+    # Pairs of occupied neighbouring cells (half of the 26 offsets suffice).
+    pairs = []
+    for dx in (-1, 0, 1):
+        for dy in (-1, 0, 1):
+            for dz in (-1, 0, 1):
+                if (dx, dy, dz) <= (0, 0, 0):
+                    continue
+                nk = uk + (dx << 42) + (dy << 21) + dz
+                pos = np.clip(np.searchsorted(uk, nk), 0, len(uk) - 1)
+                src = np.flatnonzero(uk[pos] == nk)
+                pairs.append((src, pos[src]))
+    a = np.concatenate([p[0] for p in pairs]) if pairs else np.zeros(0, np.int64)
+    b = np.concatenate([p[1] for p in pairs]) if pairs else np.zeros(0, np.int64)
+    # Spread the smallest label over the pairs until nothing changes, with
+    # pointer jumping so long chains converge quickly.
+    lab = np.arange(len(uk))
+    while True:
+        m = np.minimum(lab[a], lab[b])
+        new = lab.copy()
+        np.minimum.at(new, a, m)
+        np.minimum.at(new, b, m)
+        new = new[new]
+        if np.array_equal(new, lab):
+            break
+        lab = new
+    _, lab = np.unique(lab, return_inverse=True)
+    return lab[inv]
+
+
+def _object_like(xyz: np.ndarray, labels: np.ndarray, cell: float, min_points: int) -> np.ndarray:
+    """Which groups look like an object rather than a false alarm: enough
+    points over more than one cell, some height (a flat horizontal patch is
+    floor, ceiling or a shelf seen at a grazing angle, not something that
+    moved), and not a thin line (a streak along one laser beam)."""
+    n = labels.max() + 1 if len(labels) else 0
+    ok = np.zeros(n, dtype=bool)
+    cnt = np.bincount(labels, minlength=n)
+    pairs = np.unique(np.stack([labels, _voxel_keys(xyz, cell)], 1), axis=0)
+    cells = np.bincount(pairs[:, 0], minlength=n)
+    for g in np.flatnonzero((cnt >= min_points) & (cells >= 2)):
+        p = xyz[labels == g]
+        lo, hi = np.percentile(p[:, 2], [10, 90])
+        if hi - lo < 0.15:
+            continue
+        w = np.linalg.eigvalsh(np.cov(p.T))
+        # Middle spread: a streak along one direction has almost none.
+        ok[g] = np.sqrt(max(w[1], 0.0)) > min(0.25 * cell, 0.06)
+    return ok
+
+
 def moving_mask(parts_xyz: list[np.ndarray], origins: list[np.ndarray],
                 margin: float, progress=None, skipped: list[int] | None = None,
-                ) -> list[np.ndarray]:
-    """For each cloud, True for points to keep (see module docstring).
+                grow: float = 1.0) -> list[np.ndarray]:
+    """For each cloud, True for points to keep (see the notes above).
 
     Indices of clouds whose sensor position is not plausible are appended to
     ``skipped``; they are still checked against the others, but never used as
-    evidence."""
+    evidence. ``grow`` is how far (metres) a detected object may be extended
+    over points that no other scan confirms."""
     keeps = [np.ones(len(x), dtype=bool) for x in parts_xyz]
     n = len(parts_xyz)
     if n < 2:
@@ -206,21 +389,63 @@ def moving_mask(parts_xyz: list[np.ndarray], origins: list[np.ndarray],
             if skipped is not None:
                 skipped.append(i)
     trees = [None] * n
+
+    def tree(b):
+        if trees[b] is None:
+            trees[b] = _o3d_cloud(parts_xyz[b])
+        return trees[b]
+
+    # Cells for the surface normals and for grouping: a few point spacings,
+    # so a patch holds enough points, but small next to a person.
+    cell = max(2.0 * margin, 0.15)
     for a in range(n):
         if progress:
             progress(a / n)
+        xa = parts_xyz[a]
+        if not len(xa):
+            continue
+        gone = np.zeros(len(xa), dtype=bool)
         for b in range(n):
-            if a == b or images[b] is None or not len(parts_xyz[a]):
+            if a == b or images[b] is None or not len(parts_xyz[b]):
                 continue
-            cand = np.flatnonzero(keeps[a])
-            cand = cand[images[b].seen_through(parts_xyz[a][cand], margin)]
-            if not len(cand):
-                continue
-            # Only if B has no point of its own there either.
-            if trees[b] is None:
-                trees[b] = _o3d_cloud(parts_xyz[b])
-            d = np.asarray(_o3d_cloud(parts_xyz[a][cand]).compute_point_cloud_distance(trees[b]))
-            keeps[a][cand[d > margin]] = False
+            gone[_gone_evidence(xa, images[b], parts_xyz[b], tree(b), margin, cell)] = True
+        seeds = np.flatnonzero(gone)
+        if not len(seeds):
+            continue
+        lab = _clusters(xa[seeds], cell)
+        ok = _object_like(xa[seeds], lab, cell, min_points=5)
+        seeds = seeds[ok[lab]]
+        if not len(seeds) or grow <= 0:
+            keeps[a][seeds] = False
+            continue
+        # Grow each object over nearby points of A that no other scan has a
+        # point next to (its sides the others couldn't see through).
+        reach = int(np.ceil(grow / cell))
+        q = np.floor(xa / cell).astype(np.int64)
+        lo = np.floor(xa[seeds] / cell).astype(np.int64).min(axis=0) - reach
+        hi = np.floor(xa[seeds] / cell).astype(np.int64).max(axis=0) + reach
+        box = np.all((q >= lo) & (q <= hi), axis=1)
+        idx = np.flatnonzero(box & ~gone)
+        if len(idx):
+            # Within ``grow`` of a detected point.
+            ref = _o3d_cloud(xa[seeds])
+            d = np.asarray(_o3d_cloud(xa[idx]).compute_point_cloud_distance(ref))
+            idx = idx[d <= grow]
+        if len(idx):
+            static = np.zeros(len(idx), dtype=bool)
+            for b in range(n):
+                if b == a or not len(parts_xyz[b]):
+                    continue
+                todo = np.flatnonzero(~static)
+                if not len(todo):
+                    break
+                d = np.asarray(_o3d_cloud(xa[idx[todo]]).compute_point_cloud_distance(tree(b)))
+                static[todo[d <= margin]] = True
+            idx = idx[~static]
+        both = np.r_[seeds, idx]
+        lab = _clusters(xa[both], cell)
+        hit = np.unique(lab[: len(seeds)])
+        keeps[a][both[np.isin(lab, hit)]] = False
     return keeps
 
 

@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from pcd_merge.cleanup import (CleanupOptions, dedup_mask, moving_mask, noise_mask,
+from pcd_merge.cleanup import (CleanupOptions, dedup_mask, moving_mask, noise_mask, point_spacing,
                                plausible_origin)
 from pcd_merge.merge import merge_clouds, merge_clouds_with_stats, transform_cloud
 from pcd_merge.pcd_io import PointCloud
@@ -140,3 +140,66 @@ def test_clean_masks_match_clean_and_weights_pick_the_denser_full_cloud(setup):
     a, b = rng.uniform(0, 10, (5000, 3)), rng.uniform(0, 10, (2000, 3))
     k = dedup_mask([a, b], 2.0, weights=[1.0, 10.0])
     assert not k[0].any() and k[1].all()
+
+
+# --------------------------------------------------------------------------
+# Moving objects on ray-cast scans of a room (grazing floor and ceiling)
+
+
+def _raycast_room(origin, floor_z=0.0, person=None, seed=0, n_az=720, noise=0.01):
+    """A LiDAR-like scan of a 30 x 30 x 6 m room from ``origin``: rays on a
+    regular grid of directions, hitting floor, ceiling, walls or a person
+    (vertical cylinder (x, y, radius, height))."""
+    rng = np.random.default_rng(seed)
+    az = np.radians(np.arange(n_az) * 360 / n_az)
+    el = np.radians(np.arange(-60, 60, 0.7))
+    A, E = np.meshgrid(az, el)
+    d = np.stack([np.cos(E) * np.cos(A), np.cos(E) * np.sin(A), np.sin(E)], -1).reshape(-1, 3)
+    o = np.asarray(origin, float)
+    t = np.full(len(d), np.inf)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        for axis, planes in ((2, (floor_z, 6.0)), (0, (-15.0, 15.0)), (1, (-15.0, 15.0))):
+            for p in planes:
+                tt = (p - o[axis]) / d[:, axis]
+                t = np.where((tt > 0) & (tt < t), tt, t)
+        if person is not None:
+            cx, cy, rad, h = person
+            a = d[:, 0] ** 2 + d[:, 1] ** 2
+            b = 2 * (d[:, 0] * (o[0] - cx) + d[:, 1] * (o[1] - cy))
+            c = (o[0] - cx) ** 2 + (o[1] - cy) ** 2 - rad ** 2
+            disc = b * b - 4 * a * c
+            tt = (-b - np.sqrt(disc)) / (2 * a)
+            z = o[2] + tt * d[:, 2]
+            hit = (disc > 0) & (tt > 0) & (tt < t) & (z > floor_z) & (z < floor_z + h)
+            t = np.where(hit, tt, t)
+    pts = o + d * t[:, None]
+    pts = pts[np.isfinite(t)]
+    return pts + rng.normal(0, noise, pts.shape)
+
+
+def _person_mask(pts, person, floor_z=0.0):
+    cx, cy, rad, h = person
+    return (np.hypot(pts[:, 0] - cx, pts[:, 1] - cy) < rad + 0.05) & (pts[:, 2] > floor_z + 0.25)
+
+
+@pytest.mark.parametrize("sample", [None, 20000])
+def test_moving_keeps_grazing_floor_and_finds_whole_person(sample):
+    """The second scan's floor is 4 cm higher (a typical leftover alignment
+    error). Seen from the other scanner at a grazing angle that is metres of
+    range difference, which used to flag streaks of floor and ceiling,
+    especially in the sparse preview."""
+    person = (2.0, -3.0, 0.25, 1.75)
+    origins = [np.array([-4.0, 0.0, 1.6]), np.array([5.0, 2.0, 1.5])]
+    parts = [_raycast_room(origins[0], person=person, seed=1),
+             _raycast_room(origins[1], floor_z=0.04, seed=2) + [0, 0, 0.04]]
+    origins[1] = origins[1] + [0, 0, 0.04]
+    if sample:
+        rng = np.random.default_rng(0)
+        parts = [p[rng.choice(len(p), sample, replace=False)] for p in parts]
+    s = max(point_spacing(p) for p in parts)
+    keep = moving_mask(parts, origins, margin=max(5.0 * s, 0.1))
+    dyn = _person_mask(parts[0], person)
+    assert dyn.sum() > 5
+    assert (~keep[0] & dyn).sum() >= 0.8 * dyn.sum()  # nearly the whole person
+    assert (~keep[0] & ~dyn).sum() <= 0.0005 * (~dyn).sum()  # floor, ceiling, walls stay
+    assert (~keep[1]).sum() <= 0.0005 * len(parts[1])
