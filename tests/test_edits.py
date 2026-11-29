@@ -225,3 +225,60 @@ def test_grow_object_in_a_dense_cloud_is_quick():
     assert m[-len(box):].mean() > 0.9
     assert m[:n].mean() < 0.001  # floor and wall stay
     assert took < 10  # (was several seconds for this many points; now well under one)
+
+
+def test_grouped_edits_undo_redo_and_save_as_one_step():
+    from pcd_merge.edits import Edit, EditStack, Sphere
+
+    st = EditStack()
+    st.add(Edit("delete", Sphere([0, 0, 0], 1.0), label="first"))
+    st.add_group([Edit("delete", Sphere([5, 0, 0], 1.0), scans=["a"], label="clean"),
+                  Edit("delete", Sphere([9, 0, 0], 1.0), scans=["b"], label="clean")])
+    assert [e.label for e in st.steps()] == ["first", "clean"]
+    pts = np.array([[5.0, 0, 0], [9.0, 0, 0]])
+    assert st.deleted(pts, "a").tolist() == [True, False]
+    assert st.deleted(pts, "b").tolist() == [False, True]
+    again = EditStack.from_dict(st.to_dict())
+    assert [e.label for e in again.steps()] == ["first", "clean"]
+    assert st.undo().label == "clean"
+    assert [e.label for e in st.point_edits] == ["first"]  # both scans' edits went
+    assert st.redo().label == "clean"
+    assert len(st.point_edits) == 3 and st.deleted(pts, "b").tolist() == [False, True]
+    st.undo()
+    st.undo()
+    assert not st.point_edits
+
+
+def test_cleanup_edits_delete_the_person_at_full_resolution_and_leave_no_holes():
+    """The clean-up run on a sample becomes per-scan edits: they take the
+    full-resolution points of the person, and every overlap cell keeps the
+    points of one scan."""
+    pytest.importorskip("open3d")
+    from tests.test_cleanup import _person_mask, _raycast_room
+
+    from pcd_merge.cleanup import CleanupOptions, clean_masks
+    from pcd_merge.edits import EditStack, cleanup_edits, pack_keys
+
+    person = (2.0, -3.0, 0.25, 1.75)
+    origins = [np.array([-4.0, 0.0, 1.6]), np.array([5.0, 2.0, 1.54])]
+    full = [_raycast_room(origins[0], person=person, seed=1, n_az=1440),
+            _raycast_room([5.0, 2.0, 1.5], floor_z=0.04, seed=2, n_az=1440) + [0, 0, 0.04]]
+    rng = np.random.default_rng(0)
+    sample = [p[rng.choice(len(p), 20000, replace=False)] for p in full]
+    why = []
+    _, stats = clean_masks(sample, origins, CleanupOptions(remove_moving=True, dedup=True),
+                           why=why)
+    edits = cleanup_edits(sample, why, stats, ["a", "b"])
+    assert [e.scans for e in edits] == [["a"], ["b"]]
+    st = EditStack()
+    st.add_group(edits)
+    gone = [st.deleted(full[0], "a"), st.deleted(full[1], "b")]
+    dyn = _person_mask(full[0], person)
+    assert (gone[0] & dyn).sum() >= 0.8 * dyn.sum()
+    assert gone[1].any()  # duplicates in the second scan
+    # every cell keeps the points of one scan (only the person's few are emptied)
+    c, o = stats.dedup_cell, stats.dedup_origin
+    keys = [pack_keys(np.floor((p - o) / c).astype(np.int64)) for p in full]
+    every = np.union1d(*keys)
+    emptied = np.setdiff1d(every, np.union1d(keys[0][~gone[0]], keys[1][~gone[1]]))
+    assert len(emptied) < 0.002 * len(every)

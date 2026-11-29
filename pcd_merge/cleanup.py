@@ -53,6 +53,7 @@ class CleanupStats:
     moving: list[int] = field(default_factory=list)
     duplicate: list[int] = field(default_factory=list)
     dedup_cell: float | None = None
+    dedup_origin: np.ndarray | None = None  # corner of the dedup grid (common frame)
     no_sensor_position: list[int] = field(default_factory=list)
 
     def lines(self, names: list[str]) -> list[str]:
@@ -502,14 +503,21 @@ def auto_dedup_cell(parts_xyz: list[np.ndarray]) -> float:
     return max(4.0 * s, 1e-6) if s > 0 else 0.05
 
 
+# why a point is removed (``clean_masks(why=...)``)
+KEPT, NOISE, MOVING, DUPLICATE = 0, 1, 2, 3
+
+
 def clean_masks(xyz: list[np.ndarray], origins: list[np.ndarray], opts: CleanupOptions,
-                progress=None, weights: list[float] | None = None,
+                progress=None, weights: list[float] | None = None, why: list | None = None,
                 ) -> tuple[list[np.ndarray], CleanupStats]:
     """Which points the chosen steps would remove, without removing them.
 
     ``xyz`` are the clouds' coordinates in the common frame and ``origins``
     the scanner positions in that frame. Returns, per cloud, True for points
     that are kept, plus the counts. ``weights`` is passed to :func:`dedup_mask`.
+    If ``why`` is a list, it is filled with one uint8 array per cloud saying
+    which step removed each point (:data:`NOISE`, :data:`MOVING`,
+    :data:`DUPLICATE`; :data:`KEPT` for the rest).
     """
     stats = CleanupStats()
     n = len(xyz)
@@ -522,14 +530,18 @@ def clean_masks(xyz: list[np.ndarray], origins: list[np.ndarray], opts: CleanupO
             progress(msg, (steps.index(step) + frac) / len(steps))
 
     keep = [np.ones(len(x), dtype=bool) for x in xyz]
+    reason = [np.zeros(len(x), dtype=np.uint8) for x in xyz]
+    if why is not None:
+        why[:] = reason
     # Indices (into the original arrays) of the points still in play.
     alive = [np.arange(len(x)) for x in xyz]
 
-    def drop(masks):
+    def drop(masks, code):
         removed = []
         for i, m in enumerate(masks):
             gone = alive[i][~m]
             keep[i][gone] = False
+            reason[i][gone] = code
             alive[i] = alive[i][m]
             removed.append(len(gone))
         return removed
@@ -542,7 +554,7 @@ def clean_masks(xyz: list[np.ndarray], origins: list[np.ndarray], opts: CleanupO
         for i, x in enumerate(cur()):
             report(f"Removing noise ({i + 1}/{n})", i / n, "noise")
             masks.append(noise_mask(x, opts.denoise_neighbors, opts.denoise_std_ratio))
-        stats.noise = drop(masks)
+        stats.noise = drop(masks, NOISE)
 
     if opts.remove_moving and several:
         pts = cur()
@@ -553,14 +565,16 @@ def clean_masks(xyz: list[np.ndarray], origins: list[np.ndarray], opts: CleanupO
         masks = moving_mask(pts, [np.asarray(o, float) for o in origins], margin,
                             lambda f: report("Removing moving objects", f, "moving"),
                             skipped=stats.no_sensor_position)
-        stats.moving = drop(masks)
+        stats.moving = drop(masks, MOVING)
 
     if opts.dedup and several:
         report("Removing duplicate points in overlaps", 0.0, "dedup")
         pts = cur()
         cell = opts.dedup_cell or auto_dedup_cell(pts)
         stats.dedup_cell = cell
-        stats.duplicate = drop(dedup_mask(pts, cell, weights))
+        nonempty = [x for x in pts if len(x)]
+        stats.dedup_origin = np.concatenate(nonempty).min(axis=0) if nonempty else None
+        stats.duplicate = drop(dedup_mask(pts, cell, weights), DUPLICATE)
 
     return keep, stats
 

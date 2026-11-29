@@ -396,7 +396,7 @@ class MainWindow(QMainWindow):
         elif what == "edits":
             self.view.walk_edits_changed()
             self.edit_panel.edits_changed()
-            self.align_panel.update_cleanup_summary()
+            self.align_panel.cleanup_changed()  # the preview leaves deleted points out
         elif what == "project":
             self.view.leave_walk()
             self.align_panel.load_settings()

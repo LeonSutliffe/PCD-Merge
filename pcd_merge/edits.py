@@ -311,16 +311,22 @@ class Edit:
     scans: list | None = None  # scan keys it applies to; None = every scan
     label: str = ""
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
+    # Edits made together (the automatic clean-up: one per scan) share a
+    # group; undo and redo take the whole group, the history shows one line.
+    group: str | None = None
 
     def to_dict(self) -> dict:
-        return {"id": self.id, "action": self.action, "label": self.label,
-                "scans": self.scans, "region": self.region.to_dict()}
+        d = {"id": self.id, "action": self.action, "label": self.label,
+             "scans": self.scans, "region": self.region.to_dict()}
+        if self.group:
+            d["group"] = self.group
+        return d
 
     @classmethod
     def from_dict(cls, d: dict) -> "Edit":
         return cls(action=d["action"], region=region_from_dict(d["region"]),
                    scans=d.get("scans"), label=d.get("label", ""), id=d.get("id") or
-                   uuid.uuid4().hex[:10])
+                   uuid.uuid4().hex[:10], group=d.get("group"))
 
 
 @dataclass
@@ -362,6 +368,17 @@ class EditStack:
         self.edits.append(edit)
         self._redo.clear()
 
+    def add_group(self, edits) -> None:
+        """Several edits as one step (one undo, one line in the history)."""
+        edits = list(edits)
+        if not edits:
+            return
+        g = uuid.uuid4().hex[:10]
+        for e in edits:
+            e.group = g
+        self.edits += edits
+        self._redo.clear()
+
     def split(self, plane: HalfSpace, names=("Part A", "Part B"), within: Part | None = None):
         """Cut the site (or one part) in two along a plane. Returns the new parts."""
         base = list(within.regions) if within is not None else []
@@ -389,6 +406,14 @@ class EditStack:
             self._redo.append(("parts", list(self.parts)))
             self.parts = e[1]
             return "split"
+        if e.group:  # the rest of its group goes with it
+            taken = [e]
+            while self.edits and isinstance(self.edits[-1], Edit) \
+                    and self.edits[-1].group == e.group:
+                taken.append(self.edits.pop())
+            taken.reverse()
+            self._redo.append(("group", taken))
+            return taken[0]
         self._redo.append(e)
         return e
 
@@ -396,6 +421,9 @@ class EditStack:
         if not self._redo:
             return None
         e = self._redo.pop()
+        if isinstance(e, tuple) and e[0] == "group":
+            self.edits += e[1]
+            return e[1][0]
         if isinstance(e, tuple):
             self.edits.append(("parts", list(self.parts)))
             self.parts = e[1]
@@ -411,6 +439,16 @@ class EditStack:
 
     def __bool__(self) -> bool:
         return bool(self.point_edits)
+
+    def steps(self) -> list[Edit]:
+        """The point edits as the history shows them: a group only once."""
+        out, seen = [], None
+        for e in self.point_edits:
+            if e.group and e.group == seen:
+                continue
+            seen = e.group
+            out.append(e)
+        return out
 
     def deleted(self, xyz: np.ndarray, scan_key: str | None = None) -> np.ndarray:
         """Which of these project-frame points of one scan are deleted."""
@@ -597,3 +635,52 @@ def filter_clouds(clouds, transforms, stack: EditStack | None, keys, part: Part 
         out.append(c if keep.all() else
                    PointCloud(c.data[keep], c.path, c.viewpoint, dict(c.extra)))
     return out
+
+
+# --------------------------------------------------------------------------
+# Automatic clean-up as edits
+
+
+def cleanup_edits(xyz, why, stats, keys, label: str = "") -> list[Edit]:
+    """Turn what the automatic clean-up found on the drawn points into
+    delete edits, one per scan (scan ``i``'s cells only delete its own
+    points), so they apply live and to every full-resolution point.
+
+    ``xyz`` are the scans' drawn points in the project frame, ``why`` the
+    reasons from :func:`~pcd_merge.cleanup.clean_masks` (``why=``) and
+    ``stats`` its stats. Duplicates become the overlap cells where the scan
+    lost (the same cells the merge uses, so the result is the same);
+    moving objects become cells about the size of the drawn spacing, one
+    cell grown so the full-resolution points between drawn ones are
+    included. Noise is left alone: it is decided point by point, which a
+    sample cannot do for points it does not hold.
+    """
+    from .cleanup import DUPLICATE, MOVING, point_spacing
+
+    out = []
+    for x, w, key in zip(xyz, why, keys):
+        if w is None or not len(x) or key is None:
+            continue
+        regions = []
+        dup = w == DUPLICATE
+        if dup.any() and stats.dedup_cell and stats.dedup_origin is not None:
+            o, c = np.asarray(stats.dedup_origin, float), float(stats.dedup_cell)
+            ijk = np.floor((x[dup] - o) / c).astype(np.int64)
+            regions.append(Voxels(c, o, pack_keys(ijk)))
+        mov = w == MOVING
+        if mov.any():
+            s = point_spacing(x) if len(x) > 1 else 0.0
+            c = float(np.clip(1.5 * s, 0.03, 0.5)) if s > 0 else 0.1
+            o = np.floor(x[mov].min(axis=0) / c) * c
+            ijk = np.floor((x[mov] - o) / c).astype(np.int64)
+            grown = (ijk[:, None, :] + _NEIGHBOURS[None]).reshape(-1, 3)
+            regions.append(Voxels(c, o, pack_keys(grown)))
+        if regions:
+            n = int(dup.sum() + mov.sum())
+            out.append(Edit("delete", union(regions), scans=[key],
+                            label=label or f"Automatic clean-up ({n:,} drawn points)"))
+    return out
+
+
+_NEIGHBOURS = np.array([(i, j, k) for i in (-1, 0, 1) for j in (-1, 0, 1) for k in (-1, 0, 1)],
+                       dtype=np.int64)

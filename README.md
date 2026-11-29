@@ -129,8 +129,12 @@ vertical wall along the line). The parts are listed on the left: tick to show or
 hide them, double-click to rename, right-click > *Save this part…* to save one
 on its own. A part can be split again; Undo joins them back. **Colour: Height**
 in the view makes floors easy to tell apart. The **automatic clean-up**
-(duplicates, noise, moving objects) is set in Edit mode too and is applied when
-saving.
+(duplicates, noise, moving objects) is in Edit mode too. Tick what to look for
+and the view shows what it finds (in white, or hidden). **Delete them now**
+then deletes the moving objects and duplicates straight away, like *Delete*
+does with a selection: they leave the view, the edit is listed under *Edits*,
+Undo brings them back and *Restore* works on any part of them. Noise is decided
+point by point, so it needs every point and is removed when saving.
 
 **Projects.** *File > Save project as…* makes a folder `Name.pcdproj` that
 remembers the scans, the alignment, the quality report, the settings and the

@@ -311,6 +311,11 @@ class Document(QObject):
         self.project.edits.add(edit)
         self.edits_changed()
 
+    def add_edits(self, edits) -> None:
+        """Several edits as one step (one undo)."""
+        self.project.edits.add_group(edits)
+        self.edits_changed()
+
     def undo_edit(self):
         e = self.project.edits.undo()
         if e is not None:
